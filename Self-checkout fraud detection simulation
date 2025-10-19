@@ -1,0 +1,290 @@
+"""
+Self-checkout fraud detection simulation.
+
+Generates synthetic supermarket data, trains Logistic Regression and LSTM models,
+combines them into a 50/50 ensemble, and outputs fraud probabilities.
+
+"""
+
+import numpy as np
+import pandas as pd
+import random
+from sklearn.model_selection import train_test_split
+from sklearn.linear_model import LogisticRegression
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import precision_score, recall_score, f1_score, roc_curve, auc
+from sklearn.metrics import ConfusionMatrixDisplay
+from imblearn.over_sampling import SMOTE
+import matplotlib.pyplot as plt
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.layers import Masking, LSTM, Dense
+
+# -------------------------------------------------------------
+# 1. SYNTHETIC PRODUCT CATALOGUE & WALKING TIME MATRIX
+# -------------------------------------------------------------
+import numpy as np
+import pandas as pd
+import random
+
+random.seed(42)
+np.random.seed(42)
+
+# Define realistic supermarket product categories
+categories = [
+    "Produce", "Bakery", "Meat", "Dairy", "Frozen", "Snacks", "Beverages",
+    "Household", "PersonalCare", "Baby", "Pet", "CannedGoods", "Condiments",
+    "PastaRice", "Seafood", "Health", "Electronics", "Wine", "Tobacco"
+]
+
+# --- Synthetic product catalogue ---
+num_products = 200
+product_catalog = pd.DataFrame({
+    "product_id": range(1, num_products + 1),
+    "category": [random.choice(categories) for _ in range(num_products)],
+    "price": np.round(np.random.uniform(0.5, 25.0, num_products), 2)
+})
+
+# --- Synthetic walking time matrix ---
+num_cats = len(categories)
+base = np.random.uniform(5, 20, (num_cats, num_cats))     # base seconds between categories
+# make transitions to same category faster
+for i in range(num_cats):
+    base[i, i] = np.random.uniform(2, 5)
+# add some directional noise (asymmetric walking paths)
+noise = np.random.normal(0, 1.5, base.shape)
+walking_times = np.clip(base + noise, 1.5, None)
+
+time_matrix_df = pd.DataFrame(
+    walking_times, index=range(1, num_cats + 1), columns=range(1, num_cats + 1)
+)
+time_matrix = time_matrix_df.values
+category_to_id = {cat: i + 1 for i, cat in enumerate(categories)}
+
+print(f" Generated synthetic product catalogue with {num_products} products "
+      f"across {num_cats} categories and walking-time matrix shape {time_matrix.shape}")
+
+# -------------------------------------------------------------
+# 2. SYNTHETIC TRANSACTION GENERATION
+# -------------------------------------------------------------
+def generate_transactions(num_transactions=1000, fraud_rate=0.09):
+    """Generate synthetic transaction data with realistic fraud simulation."""
+    transactions = []
+    for _ in range(num_transactions):
+        m = random.randint(1, 15)
+        cats, prices, actual_gaps = [], [], [0.0] * m
+        for _ in range(m):
+            prod = product_catalog.sample(1).iloc[0]
+            cat = prod["category"]
+            price = float(prod["price"])
+            cats.append(category_to_id[cat])
+            prices.append(price)
+        # time gaps between categories
+        for j in range(1, m):
+            prev_cat, curr_cat = cats[j - 1], cats[j]
+            expected = time_matrix[prev_cat - 1, curr_cat - 1]
+            gap = max(0, np.random.normal(expected, 0.1 * expected))
+            actual_gaps[j] = gap
+        transactions.append({"categories": cats, "prices": prices, "actual_gaps": actual_gaps, "label": 0})
+
+    # --- Fraud injection ---
+    eligible = [i for i, t in enumerate(transactions) if len(t["categories"]) > 2]
+    num_frauds = int(fraud_rate * num_transactions)
+
+    # Prevent sampling errors:
+    if not eligible:
+        print("No eligible transactions for fraud generation (too few multi-item transactions).")
+        return transactions
+    if num_frauds > len(eligible):
+        num_frauds = len(eligible)
+
+    fraud_indices = random.sample(eligible, num_frauds)
+
+    for idx in fraud_indices:
+        t = transactions[idx]
+        m = len(t["categories"])
+        remove_count = 1 if m <= 3 else random.choice([1, 2])
+        # Avoid removing more items than possible
+        removable_positions = list(range(1, m - 1))
+        if remove_count > len(removable_positions):
+            remove_count = len(removable_positions)
+        if remove_count == 0:
+            continue
+        positions = sorted(random.sample(removable_positions, remove_count), reverse=True)
+
+        for pos in positions:
+            t["categories"].pop(pos)
+            t["prices"].pop(pos)
+            if pos < len(t["actual_gaps"]) - 1:
+                t["actual_gaps"][pos] += t["actual_gaps"][pos + 1]
+                t["actual_gaps"].pop(pos + 1)
+            else:
+                t["actual_gaps"].pop(pos)
+        t["label"] = 1
+    return transactions
+
+    # make some fraudulent transactions
+    num_frauds = int(fraud_rate * num_transactions)
+    eligible = [i for i, t in enumerate(transactions) if len(t["categories"]) > 2]
+    fraud_indices = random.sample(eligible, num_frauds)
+    for idx in fraud_indices:
+        t = transactions[idx]
+        m = len(t["categories"])
+        remove_count = random.choice([1, 2])
+        positions = sorted(random.sample(range(1, m - 1), remove_count), reverse=True)
+        for pos in positions:
+            t["categories"].pop(pos)
+            t["prices"].pop(pos)
+            if pos < len(t["actual_gaps"]) - 1:
+                t["actual_gaps"][pos] += t["actual_gaps"][pos + 1]
+                t["actual_gaps"].pop(pos + 1)
+            else:
+                t["actual_gaps"].pop(pos)
+        t["label"] = 1
+    return transactions
+
+transactions = generate_transactions()
+print(f"Generated {len(transactions)} transactions with {sum(t['label'] for t in transactions)} fraudulent cases.")
+
+# -------------------------------------------------------------
+# 3. FEATURE ENGINEERING
+# -------------------------------------------------------------
+def expected_time_diff(prev_cat, curr_cat, actual_gap):
+    return actual_gap - time_matrix[prev_cat - 1, curr_cat - 1]
+
+labels = [t["label"] for t in transactions]
+train_idx, test_idx = train_test_split(range(len(transactions)), test_size=0.2, stratify=labels, random_state=42)
+train_tx = [transactions[i] for i in train_idx]
+test_tx = [transactions[i] for i in test_idx]
+
+max_len = max(len(t["categories"]) for t in transactions)
+feature_dim = num_cats + 3  # one-hot + price, time_gap, time_diff
+
+def build_features(tx_list):
+    tabular, seq, y = [], [], []
+    for t in tx_list:
+        cats, prices, gaps, label = t["categories"], t["prices"], t["actual_gaps"], t["label"]
+        m = len(cats)
+        total_value = sum(prices)
+        avg_price = total_value / m
+        median_price = np.median(prices)
+        fdict = dict(
+            total_value=total_value,
+            avg_price=avg_price,
+            median_price=median_price,
+            max_price=max(prices),
+            min_price=min(prices),
+            total_items=m
+        )
+        if m > 1:
+            g = gaps[1:]
+            fdict.update(
+                total_time=sum(g),
+                time_avg=np.mean(g),
+                time_max=max(g),
+                time_min=min(g),
+                time_diff_max=max([expected_time_diff(cats[j - 1], cats[j], gaps[j]) for j in range(1, m)])
+            )
+        else:
+            fdict.update(total_time=0, time_avg=0, time_max=0, time_min=0, time_diff_max=0)
+        for c in range(1, num_cats + 1):
+            fdict[f"cat_{c}"] = 1 if c in cats else 0
+        tabular.append(fdict)
+        y.append(label)
+
+        seq_arr = np.zeros((max_len, feature_dim))
+        for j in range(m):
+            onehot = np.zeros(num_cats)
+            onehot[cats[j] - 1] = 1
+            if j == 0:
+                gap = diff = 0
+            else:
+                gap = gaps[j]
+                diff = expected_time_diff(cats[j - 1], cats[j], gaps[j])
+            seq_arr[j] = np.concatenate([onehot, [prices[j], gap, diff]])
+        seq.append(seq_arr)
+    return pd.DataFrame(tabular), np.array(seq), np.array(y)
+
+X_train_df, X_train_seq, y_train = build_features(train_tx)
+X_test_df, X_test_seq, y_test = build_features(test_tx)
+
+# -------------------------------------------------------------
+# 4. PREPROCESSING (Scaling + SMOTE)
+# -------------------------------------------------------------
+numeric_cols = [c for c in X_train_df.columns if not c.startswith("cat_")]
+scaler = StandardScaler()
+X_train_scaled_num = scaler.fit_transform(X_train_df[numeric_cols])
+X_test_scaled_num = scaler.transform(X_test_df[numeric_cols])
+X_train_scaled = np.hstack([X_train_scaled_num, X_train_df.drop(columns=numeric_cols).values])
+X_test_scaled = np.hstack([X_test_scaled_num, X_test_df.drop(columns=numeric_cols).values])
+
+smote = SMOTE(random_state=42)
+X_train_res, y_train_res = smote.fit_resample(X_train_scaled, y_train)
+print(f"Training set balanced with SMOTE: {X_train_scaled.shape[0]} -> {X_train_res.shape[0]} samples")
+
+# scale seq numeric features
+price_mean = X_train_seq[:, :, num_cats].mean()
+price_std = X_train_seq[:, :, num_cats].std() or 1
+X_train_seq[:, :, num_cats] = (X_train_seq[:, :, num_cats] - price_mean) / price_std
+X_test_seq[:, :, num_cats] = (X_test_seq[:, :, num_cats] - price_mean) / price_std
+
+# -------------------------------------------------------------
+# 5. MODEL TRAINING
+# -------------------------------------------------------------
+# Logistic Regression
+log_model = LogisticRegression(max_iter=200, random_state=42)
+log_model.fit(X_train_res, y_train_res)
+y_prob_log = log_model.predict_proba(X_test_scaled)[:, 1]
+y_pred_log = (y_prob_log >= 0.5).astype(int)
+
+# LSTM Model
+lstm_model = Sequential([
+    Masking(mask_value=0.0, input_shape=(max_len, feature_dim)),
+    LSTM(64, activation='tanh'),
+    Dense(1, activation='sigmoid')
+])
+lstm_model.compile(loss='binary_crossentropy', optimizer='adam')
+lstm_model.fit(X_train_seq, y_train, epochs=8, batch_size=32, verbose=0)
+y_prob_lstm = lstm_model.predict(X_test_seq).flatten()
+y_pred_lstm = (y_prob_lstm >= 0.5).astype(int)
+
+# Evaluate
+def evaluate(name, y_true, y_pred):
+    p, r, f = precision_score(y_true, y_pred), recall_score(y_true, y_pred), f1_score(y_true, y_pred)
+    print(f"{name}: Precision={p:.2f}, Recall={r:.2f}, F1={f:.2f}")
+    return p, r, f
+
+print()
+evaluate("Logistic Regression", y_test, y_pred_log)
+evaluate("LSTM", y_test, y_pred_lstm)
+
+# -------------------------------------------------------------
+# 6. ENSEMBLE (Equal Weight 50/50)
+# -------------------------------------------------------------
+ensemble_prob = 0.5 * y_prob_log + 0.5 * y_prob_lstm
+y_pred_ens = (ensemble_prob >= 0.5).astype(int)
+evaluate("Ensemble (50/50)", y_test, y_pred_ens)
+
+# ROC Curves
+fpr_log, tpr_log, _ = roc_curve(y_test, y_prob_log)
+fpr_lstm, tpr_lstm, _ = roc_curve(y_test, y_prob_lstm)
+fpr_ens, tpr_ens, _ = roc_curve(y_test, ensemble_prob)
+plt.plot(fpr_log, tpr_log, label=f"Logistic (AUC={auc(fpr_log,tpr_log):.2f})")
+plt.plot(fpr_lstm, tpr_lstm, label=f"LSTM (AUC={auc(fpr_lstm,tpr_lstm):.2f})")
+plt.plot(fpr_ens, tpr_ens, label=f"Ensemble (AUC={auc(fpr_ens,tpr_ens):.2f})")
+plt.plot([0, 1], [0, 1], 'k--')
+plt.legend(); plt.xlabel("False Positive Rate"); plt.ylabel("True Positive Rate")
+plt.title("ROC Curves - Fraud Detection Models")
+plt.savefig("roc_curves.png"); plt.close()
+
+# -------------------------------------------------------------
+# 7. FINAL FRAUD PROBABILITY OUTPUT
+# -------------------------------------------------------------
+results_df = X_test_df.copy()
+results_df["True_Label"] = y_test
+results_df["Fraud_Prob"] = ensemble_prob
+results_df["Pred_Label"] = y_pred_ens
+results_df = results_df.sort_values("Fraud_Prob", ascending=False).reset_index(drop=True)
+results_df.to_csv("fraud_predictions.csv", index=False)
+
+print("\n Final fraud probabilities saved to 'fraud_predictions.csv'")
+print(results_df.head(10))
